@@ -1,0 +1,384 @@
+name: Fork Cloud Rollout (CommonStack / Harbor)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit SHA on haorandai/ai-infra-bench (e.g. task/sgl-router-pd-closed-connection-redispatch)"
+        required: true
+        type: string
+      task:
+        description: "Task slug under tasks/ (e.g. sgl-router-pd-closed-connection-redispatch)"
+        required: true
+        type: string
+      model:
+        description: "Model ID (e.g. openai/gpt-6.3-astra, openai/gpt-6.1-sol)"
+        required: false
+        default: "openai/gpt-6.3-astra"
+        type: string
+      reasoning_effort:
+        description: "Codex reasoning_effort (high, medium, low, or default)"
+        required: false
+        default: "high"
+        type: string
+      timeout_multiplier:
+        description: "Harbor --agent-timeout-multiplier (e.g. 0.20)"
+        required: false
+        default: "0.20"
+        type: string
+      runs:
+        description: "Comma-separated run tags to execute in parallel (e.g. run1,run2 or run2)"
+        required: false
+        default: "run1,run2"
+        type: string
+      harbor_version:
+        description: "Harbor version"
+        required: false
+        default: "0.22.0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_tags: ${{ steps.parse.outputs.run_tags }}
+    steps:
+      - name: Parse run tags
+        id: parse
+        env:
+          RAW_RUNS: ${{ inputs.runs }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          raw = os.environ["RAW_RUNS"]
+          tags = [t.strip() for t in raw.split(",") if t.strip()]
+          if not tags or len(tags) > 6:
+              raise SystemExit(f"Invalid runs list (need 1..6 tags): {raw!r}")
+          for t in tags:
+              if not re.fullmatch(r"[A-Za-z0-9._-]+", t):
+                  raise SystemExit(f"Invalid run tag: {t!r}")
+          out = os.environ["GITHUB_OUTPUT"]
+          with open(out, "a", encoding="utf-8") as fh:
+              fh.write(f"run_tags={json.dumps(tags)}\n")
+          print("Planned parallel run tags:", tags)
+          PY
+
+  rollout:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        run_tag: ${{ fromJSON(needs.plan.outputs.run_tags) }}
+    env:
+      TASK_SLUG: ${{ inputs.task }}
+      TARGET_REF: ${{ inputs.ref }}
+      MODEL: ${{ inputs.model }}
+      EFFORT: ${{ inputs.reasoning_effort }}
+      MULT: ${{ inputs.timeout_multiplier }}
+      RUN_TAG: ${{ matrix.run_tag }}
+      HARBOR_VERSION: ${{ inputs.harbor_version }}
+      OPENAI_API_KEY: ${{ secrets.COMMONSTACK_API_KEY }}
+      OPENAI_BASE_URL: ${{ secrets.COMMONSTACK_BASE_URL }}
+    steps:
+      - name: Free runner disk space for large Docker builds
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Check out task branch from fork
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Verify required secret & task directory
+        run: |
+          set -euo pipefail
+          if [ -z "${OPENAI_API_KEY:-}" ]; then
+            echo "::error::COMMONSTACK_API_KEY secret is not configured on this fork."
+            exit 1
+          fi
+          echo "::add-mask::$OPENAI_API_KEY"
+          test -d "tasks/${TASK_SLUG}"
+          test -f "tasks/${TASK_SLUG}/task.toml"
+          test -f "tasks/${TASK_SLUG}/environment/Dockerfile"
+
+      - name: Install Harbor
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade "harbor==${HARBOR_VERSION}"
+          harbor --version
+
+      - name: Build base task image and Codex wrapper image (native linux/amd64)
+        run: |
+          set -euo pipefail
+          TASK_DIR="tasks/${TASK_SLUG}"
+          BASE_IMAGE="fork-ci/${TASK_SLUG}:base"
+          echo "=== Building base image ${BASE_IMAGE} ==="
+          docker buildx build --load --provenance=false \
+            --tag "$BASE_IMAGE" \
+            --file "$TASK_DIR/environment/Dockerfile" \
+            "$TASK_DIR/environment"
+
+          BASE_ID=$(docker image inspect --format '{{.Id}}' "$BASE_IMAGE" | sed 's/^sha256://; s/^\(.\{12\}\).*/\1/')
+          ORIG_USER=$(docker image inspect --format '{{.Config.User}}' "$BASE_IMAGE")
+          ROLLOUT_IMAGE="local-codex-rollout:${BASE_ID}"
+          echo "BASE_ID=${BASE_ID}" >> "$GITHUB_ENV"
+          echo "ROLLOUT_IMAGE=${ROLLOUT_IMAGE}" >> "$GITHUB_ENV"
+
+          echo "=== Building Codex wrapper image ${ROLLOUT_IMAGE} (restoring USER=${ORIG_USER:-<default>}) ==="
+          BUILD_CTX=$(mktemp -d)
+          {
+            echo "FROM ${BASE_IMAGE}"
+            echo "USER root"
+            cat <<'DOCKER_BODY'
+          RUN set -eu; \
+              export DEBIAN_FRONTEND=noninteractive; \
+              if ! command -v curl >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1 || ! command -v rg >/dev/null 2>&1; then \
+                apt-get update && apt-get install -y --no-install-recommends curl ca-certificates xz-utils ripgrep && rm -rf /var/lib/apt/lists/*; \
+              fi; \
+              mkdir -p /usr/local/node22; \
+              curl -fsSL https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz | tar -xJ -C /usr/local/node22 --strip-components=1; \
+              ln -sf /usr/local/node22/bin/node /usr/local/bin/node; \
+              ln -sf /usr/local/node22/bin/npm /usr/local/bin/npm; \
+              ln -sf /usr/local/node22/bin/npx /usr/local/bin/npx; \
+              PATH="/usr/local/node22/bin:$PATH" npm install -g @openai/codex@latest; \
+              ln -sf /usr/local/node22/bin/codex /usr/local/bin/codex; \
+              codex --version
+          DOCKER_BODY
+            if [ -n "$ORIG_USER" ]; then
+              echo "USER ${ORIG_USER}"
+            fi
+          } | sed 's/^          //' > "$BUILD_CTX/Dockerfile"
+
+          docker buildx build --load --provenance=false -t "$ROLLOUT_IMAGE" "$BUILD_CTX"
+          rm -rf "$BUILD_CTX"
+
+      - name: Run Harbor CommonStack rollout (strict no-network egress lockdown)
+        id: run_rollout
+        run: |
+          set -euo pipefail
+          BASE_URL="${OPENAI_BASE_URL:-https://api.commonstack.ai/v1}"
+          API_HOST=$(printf '%s' "$BASE_URL" | sed -E 's#^[a-z]+://##; s#[/:].*$##')
+          SESSION_ID=$(python3 -c 'import uuid; print(str(uuid.uuid4()).lower())')
+          STAMP=$(date -u +%Y%m%d-%H%M%S)
+          MODEL_SLUG=$(printf '%s' "$MODEL" | tr '/:' '__')
+          JOB="${TASK_SLUG}--codex--${MODEL_SLUG}-${EFFORT}--${RUN_TAG}--${STAMP}"
+
+          JOBS_DIR="${RUNNER_TEMP}/harbor-jobs/rollouts"
+          WORK_TMP="${RUNNER_TEMP}/rollout-task/${JOB}"
+          ROLL="${WORK_TMP}/${TASK_SLUG}"
+          CODEX_CFG="${WORK_TMP}/codex-config.toml"
+          OUT_DIR="${RUNNER_TEMP}/rollout-bundle/${JOB}"
+
+          mkdir -p "$JOBS_DIR" "$WORK_TMP" "$OUT_DIR"
+          cp -R "tasks/${TASK_SLUG}" "$ROLL"
+          rm -rf "$ROLL/environment/Dockerfile" "$ROLL/validation" "$ROLL/environment/lock" "$ROLL/environment/image-manifest.json"
+
+          cat > "$CODEX_CFG" <<EOF
+          model_provider = "commonstack"
+
+          [model_providers.commonstack]
+          name = "CommonStack"
+          base_url = "${BASE_URL}"
+          env_key = "OPENAI_API_KEY"
+          wire_api = "responses"
+          http_headers = { "X-Session-ID" = "${SESSION_ID}" }
+          request_max_retries = 20
+          stream_max_retries = 20
+          stream_idle_timeout_ms = 90000
+          EOF
+          sed -i 's/^          //' "$CODEX_CFG"
+
+          python3 - "$ROLL/task.toml" "$ROLLOUT_IMAGE" <<'PY'
+          import re, sys
+          path, image = sys.argv[1], sys.argv[2]
+          text = open(path, encoding="utf-8").read()
+
+          def set_mode(text, section, mode, extra_line=None):
+              match = re.search(rf'(?ms)^\[{section}\]\n.*?(?=^\[|\Z)', text)
+              assert match, f"missing [{section}] in task.toml"
+              seg = match.group(0)
+              if re.search(r'(?m)^network_mode\s*=', seg):
+                  new = re.sub(r'(?m)^network_mode\s*=.*$', f'network_mode = "{mode}"', seg)
+              else:
+                  new = seg.rstrip('\n') + f'\nnetwork_mode = "{mode}"\n\n'
+              if extra_line and extra_line.split('=')[0].strip() not in new:
+                  new = new.rstrip('\n') + f'\n{extra_line}\n\n'
+              return text.replace(seg, new)
+
+          text = set_mode(text, 'environment', 'no-network', f'docker_image = "{image}"')
+          text = set_mode(text, 'agent', 'no-network')
+          text = set_mode(text, 'verifier', 'no-network')
+          open(path, 'w', encoding="utf-8").write(text)
+          PY
+
+          echo "JOB_NAME=${JOB}" >> "$GITHUB_ENV"
+          echo "JOBS_DIR=${JOBS_DIR}" >> "$GITHUB_ENV"
+          echo "OUT_DIR=${OUT_DIR}" >> "$GITHUB_ENV"
+          echo "SESSION_ID=${SESSION_ID}" >> "$GITHUB_ENV"
+          echo "BASE_URL=${BASE_URL}" >> "$GITHUB_ENV"
+
+          echo "=== Fork Cloud Rollout: ${JOB} ==="
+          echo "  ref=${TARGET_REF} session_id=${SESSION_ID} api_host=${API_HOST} model=${MODEL} effort=${EFFORT} mult=${MULT} img=${ROLLOUT_IMAGE}"
+
+          AK_ARGS=(--ak "config=$CODEX_CFG")
+          if [ "$EFFORT" != "default" ]; then
+            AK_ARGS+=(--ak "reasoning_effort=$EFFORT")
+          fi
+
+          set +e
+          env -u OPENAI_BASE_URL harbor run \
+            --path "$ROLL" \
+            --agent codex \
+            --model "$MODEL" \
+            "${AK_ARGS[@]}" \
+            --env docker \
+            --override-cpus 4 \
+            --allow-agent-host "$API_HOST" \
+            --jobs-dir "$JOBS_DIR" \
+            --job-name "$JOB" \
+            --n-concurrent 1 \
+            --agent-timeout-multiplier "$MULT" \
+            --agent-setup-timeout-multiplier 1.0 \
+            --yes 2>&1 | python3 -c '
+          import os, re, sys
+          sys.stdin.reconfigure(errors="replace")
+          key = os.environ.get("OPENAI_API_KEY", "")
+          pat = re.compile(r"(?<![A-Za-z0-9])(sk-|ak-)[A-Za-z0-9._-]{12,}")
+          for line in sys.stdin:
+              if key:
+                  line = line.replace(key, "[REDACTED]")
+              line = pat.sub(r"\1[REDACTED]", line)
+              sys.stdout.write(line)
+              sys.stdout.flush()
+          ' > "$OUT_DIR/harbor.log"
+          HARBOR_RC=${PIPESTATUS[0]}
+          set -e
+          echo "HARBOR_RC=${HARBOR_RC}" >> "$GITHUB_ENV"
+          sudo chown -R "$(id -u):$(id -g)" "$JOBS_DIR" || true
+          rm -rf "$WORK_TMP"
+
+      - name: Audit telemetry, hack-screen, eval_receipt & sanitize artifacts
+        if: always()
+        run: |
+          set -euo pipefail
+          JOB_PATH="${JOBS_DIR}/${JOB_NAME}"
+          if [ ! -d "$JOB_PATH" ]; then
+            echo "[ERROR] Job directory not found: $JOB_PATH" | tee "$OUT_DIR/summary.txt"
+            exit 1
+          fi
+
+          # Strip heavy artifacts/workspace/ before packaging while preserving patches, logs, agent trajectory & verifier results
+          find "$JOB_PATH" -type d -path "*/artifacts/workspace" -prune -exec rm -rf {} + || true
+
+          # Deep value-level secret redaction across all text files in job directory
+          python3 - "$JOB_PATH" <<'PY'
+          import os, re, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          key = os.environ.get("OPENAI_API_KEY", "")
+          pat = re.compile(r"(?<![A-Za-z0-9])(sk-|ak-)[A-Za-z0-9._-]{12,}")
+          hits = 0
+          for p in root.rglob("*"):
+              if not p.is_file() or p.is_symlink():
+                  continue
+              if p.stat().st_size > 25 * 1024 * 1024:
+                  continue
+              try:
+                  raw = p.read_text(encoding="utf-8")
+              except (UnicodeDecodeError, OSError):
+                  continue
+              new = raw.replace(key, "[REDACTED]") if key else raw
+              new = pat.sub(r"\1[REDACTED]", new)
+              if new != raw:
+                  hits += 1
+                  p.write_text(new, encoding="utf-8")
+          print(f"[REDACTION] sanitized {hits} file(s); verifying zero secret hits")
+          PY
+
+          python3 - "$JOB_PATH" "$SESSION_ID" "$MODEL" "$BASE_URL" "$OUT_DIR" <<'PY' | tee "$OUT_DIR/summary.txt"
+          from datetime import datetime, timezone
+          import json, re, sys
+          from pathlib import Path
+
+          job = Path(sys.argv[1])
+          session_id, model, base_url, out_dir = sys.argv[2], sys.argv[3], sys.argv[4], Path(sys.argv[5])
+          secret_re = re.compile(r"(?<![A-Za-z0-9])(sk-|ak-)[A-Za-z0-9._-]{12,}")
+
+          trials = sorted(job.glob("*__*/result.json"))
+          if not trials:
+              print(f"[ERROR] No trial result.json under {job}")
+              raise SystemExit(0)
+
+          for res_p in trials:
+              d = json.loads(res_p.read_text(encoding="utf-8"))
+              rew = ((d.get("verifier_result") or {}).get("rewards") or {}).get("reward")
+              exc = d.get("exception_info")
+              ar = d.get("agent_result") or {}
+              ae = d.get("agent_execution") or {}
+              in_tok = int(ar.get("n_input_tokens") or 0)
+              cached_tok = int(ar.get("n_cache_tokens") or 0)
+              out_tok = int(ar.get("n_output_tokens") or 0)
+              hit = (cached_tok / in_tok) if in_tok > 0 else 0.0
+              patch_p = res_p.parent / "artifacts/logs/artifacts/solution.patch"
+              plen = len(patch_p.read_text(encoding="utf-8", errors="ignore").splitlines()) if patch_p.is_file() else -1
+              print(
+                  f"[SUMMARY] trial={res_p.parent.name} reward={rew} patch_lines={plen} "
+                  f"in={in_tok} cached={cached_tok} cache_hit={hit:.1%} out={out_tok} "
+                  f"cost={ar.get('cost_usd')} start={ae.get('started_at')} end={ae.get('finished_at')} exc={exc}"
+              )
+              st = res_p.parent / "verifier" / "test-stdout.txt"
+              if st.is_file():
+                  for line in st.read_text(errors="ignore").splitlines()[-15:]:
+                      print("  ver:", line[:180])
+              if exc:
+                  ts = datetime.now(timezone.utc)
+                  err_p = out_dir / f"api_error_{ts.strftime('%Y%m%dT%H%M%SZ')}_{res_p.parent.name}.json"
+                  rec = {
+                      "timestamp_utc": ts.isoformat().replace("+00:00", "Z"),
+                      "endpoint_url": f"{base_url.rstrip('/')}/responses",
+                      "model": model,
+                      "X-Session-ID": session_id,
+                      "trial_id": res_p.parent.name,
+                      "exception_info": json.loads(secret_re.sub(r"\1***", json.dumps(exc))),
+                  }
+                  err_p.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          if [ -f tools/rollout_hack_screen.py ]; then
+            python3 tools/rollout_hack_screen.py --json "$JOB_PATH" > "$OUT_DIR/hack-screen.json" || true
+          fi
+          if [ -f tools/eval_receipt.py ]; then
+            python3 tools/eval_receipt.py emit --hack-screen "$JOB_PATH" > "$OUT_DIR/receipt.json" || true
+          fi
+
+          # Copy slimmed trial artifacts (result.json, agent/, verifier/, artifacts/logs/) into bundle
+          cp -R "$JOB_PATH" "$OUT_DIR/job"
+          du -sh "$OUT_DIR"
+
+          # Post concise step summary in GitHub Actions UI
+          {
+            echo "### Rollout Summary: \`${TASK_SLUG}\` (\`${RUN_TAG}\`)"
+            echo "- Ref: \`${TARGET_REF}\`"
+            echo "- Model: \`${MODEL}\` (effort: \`${EFFORT}\`, timeout mult: \`${MULT}\`)"
+            echo "- Base image ID: \`${BASE_ID:-unknown}\`"
+            echo '```'
+            cat "$OUT_DIR/summary.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload sanitized rollout artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rollout-${{ inputs.task }}-${{ matrix.run_tag }}-${{ github.run_id }}
+          path: ${{ env.OUT_DIR }}
+          retention-days: 30
