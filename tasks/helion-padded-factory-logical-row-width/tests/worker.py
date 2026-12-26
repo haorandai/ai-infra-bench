@@ -72,12 +72,26 @@ def _cpu_triton_env() -> Any:
             return None
         return _interpret_triton_kernel(kernel, grid, *args, **kwargs)
 
+    def _device_call(
+        function: Any, *values: object, **options: object
+    ) -> object:
+        from triton.runtime.interpreter import InterpretedFunction
+        from triton.runtime.interpreter import _patch_lang
+
+        interpreted = InterpretedFunction(function.fn)
+        scope = _patch_lang(function.fn)
+        try:
+            return interpreted.rewrite()(*values, **options)
+        finally:
+            scope.restore()
+
     prev_interpret = os.environ.get("TRITON_INTERPRET")
     os.environ["TRITON_INTERPRET"] = "1"
     has_triton.cache_clear()
     try:
         with ExitStack() as stack:
             stack.enter_context(patch.object(JITFunction, "run", run))
+            stack.enter_context(patch.object(JITFunction, "__call__", _device_call))
             stack.enter_context(patch("torch.cuda.is_available", return_value=False))
             stack.enter_context(
                 patch(

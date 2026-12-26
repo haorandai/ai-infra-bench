@@ -561,7 +561,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout_sec=900,
             unpriv_uid=65534,
             unpriv_gid=65534,
-            extra_env={"CUDA_VISIBLE_DEVICES": ""},
+            extra_env={"CUDA_VISIBLE_DEVICES": "", "TRITON_INTERPRET": "1"},
             required_keys=("run_nonce", "meta", "cases"),
         )
         verifier_lib.terminate_agent_processes(agent_uid, max_rounds=100)
