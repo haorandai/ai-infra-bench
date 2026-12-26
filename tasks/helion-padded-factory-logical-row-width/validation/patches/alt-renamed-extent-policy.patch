@@ -48,8 +48,7 @@ index cc633fb..a53c280 100644
  """The kernels whose padded factory extents device IR joins to their slices.
  
  A padded factory tensor splits a row's feature axis into two block ids
--(``Backend.joins_factory_extents``): the full slices' dim, pinned to the
-+(``Backend.joins_row_extent_policy``): the full slices' dim, pinned to the
+ (``Backend.joins_factory_extents``): the full slices' dim, pinned to the
  factory's power of two, and the dim of the reductions over the pinned values.
  The resident reduction family (``resident_reductions``) owns the axis as one
  dim, as it does when the row's length is a power of two.  Other lowerings
@@ -445,7 +444,7 @@ index 6f5f5ca..4b9151d 100644
      def name(self) -> str:
          return "triton"
  
-+    def joins_row_extent_policy(self, host_function: HostFunction) -> bool:
++    def joins_factory_extents(self, host_function: HostFunction) -> bool:
 +        # A full slice and a factory of the same width must share both
 +        # the mask and the logical extent. In particular, means and
 +        # variances divide by the live width, even in a rolled reduction.

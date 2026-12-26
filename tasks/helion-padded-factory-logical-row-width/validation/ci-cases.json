@@ -4,7 +4,7 @@
     {
       "name": "alt-renamed-extent-policy",
       "patch": "patches/alt-renamed-extent-policy.patch",
-      "patch_sha256": "a77ef06cea7c091a4bfe05e66eb093431c5ff43540046f0672263c7f80c442d4",
+      "patch_sha256": "4b79bc40cb68e6c8a4d0626c5f2299e958d10648caddffc16a558dd3c7cd3940",
       "expected_reward": 1,
       "apply_after": "base"
     },
