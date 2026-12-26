@@ -301,8 +301,7 @@ def _k_rms_norm_bwd(
     return grad_x, grad_weight.sum(0).to(weight.dtype)
 
 
-@helion.kernel(backend="tileir", static_shapes=True, autotune_effort="none")
-def _k_tileir_var_mean(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _fn_tileir_var_mean(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     n = hl.specialize(weight.size(0))
     out = torch.empty_like(x)
     for rows in hl.tile(x.size(0)):
@@ -313,8 +312,7 @@ def _k_tileir_var_mean(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@helion.kernel(backend="tileir", static_shapes=True, autotune_effort="none")
-def _k_tileir_mean(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _fn_tileir_mean(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     n = hl.specialize(weight.size(0))
     out = torch.empty_like(x)
     for rows in hl.tile(x.size(0)):
@@ -758,6 +756,13 @@ def _collect_observations(params: dict[str, Any]) -> dict[str, Any]:
     # 3. Triton & built-in TileIR generated code inspection (CPU only)
     def _collect_codegen(backend_name: str, vm_k: Any, m_k: Any) -> dict[str, Any]:
         with _cpu_bind_env(enable_tile=(backend_name == "tileir")):
+            if backend_name == "tileir":
+                vm_k = helion.kernel(
+                    backend="tileir", static_shapes=True, autotune_effort="none"
+                )(vm_k)
+                m_k = helion.kernel(
+                    backend="tileir", static_shapes=True, autotune_effort="none"
+                )(m_k)
             x = torch.ones((17, 96), dtype=torch.float32)
             w = torch.ones((96,), dtype=torch.float32)
             bound_vm = vm_k._bind_isolated((x, w))
@@ -775,7 +780,7 @@ def _collect_observations(params: dict[str, Any]) -> dict[str, Any]:
         lambda: _collect_codegen("triton", _k_var_mean, _k_mean)
     )
     cases["tileir_codegen"] = _run_case(
-        lambda: _collect_codegen("tileir", _k_tileir_var_mean, _k_tileir_mean)
+        lambda: _collect_codegen("tileir", _fn_tileir_var_mean, _fn_tileir_mean)
     )
 
     # 4. CuTe serial row-nest non-regression (CPU only, no cutlass)
