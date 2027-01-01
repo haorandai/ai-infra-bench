@@ -1,0 +1,154 @@
+name: Fork Free Oracle Repeats (Harbor)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit SHA on haorandai/ai-infra-bench"
+        required: true
+        type: string
+      task:
+        description: "Task slug under tasks/"
+        required: true
+        type: string
+      repeats:
+        description: "Comma-separated repeat tags (e.g. rep1,rep2,rep3)"
+        required: false
+        default: "rep1,rep2,rep3"
+        type: string
+      harbor_version:
+        description: "Harbor version"
+        required: false
+        default: "0.22.0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rep_tags: ${{ steps.parse.outputs.rep_tags }}
+    steps:
+      - id: parse
+        env:
+          RAW_REPS: ${{ inputs.repeats }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, re
+          tags = [x.strip() for x in os.environ["RAW_REPS"].split(",") if x.strip()]
+          if not (1 <= len(tags) <= 5):
+              raise SystemExit(f"Invalid repeats: {tags!r}")
+          for t in tags:
+              if not re.fullmatch(r"[A-Za-z0-9._-]+", t):
+                  raise SystemExit(f"Invalid tag: {t!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"rep_tags={json.dumps(tags)}\n")
+          EOF
+
+  oracle:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        rep_tag: ${{ fromJSON(needs.plan.outputs.rep_tags) }}
+    env:
+      TASK_SLUG: ${{ inputs.task }}
+      TARGET_REF: ${{ inputs.ref }}
+      REP_TAG: ${{ matrix.rep_tag }}
+      HARBOR_VERSION: ${{ inputs.harbor_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Install Harbor
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade "harbor==${HARBOR_VERSION}"
+          harbor --version
+
+      - name: Build base image and run Harbor oracle ($0 API)
+        run: |
+          set -euo pipefail
+          TASK_DIR="tasks/${TASK_SLUG}"
+          BASE_IMAGE="fork-ci/${TASK_SLUG}:base"
+          docker buildx build --load --provenance=false \
+            --tag "$BASE_IMAGE" \
+            --file "$TASK_DIR/environment/Dockerfile" \
+            "$TASK_DIR/environment"
+
+          STAMP=$(date -u +%Y%m%d-%H%M%S)
+          JOB="${TASK_SLUG}--oracle--${REP_TAG}--${STAMP}"
+          JOBS_DIR="${RUNNER_TEMP}/harbor-jobs/oracle"
+          WORK_TMP="${RUNNER_TEMP}/oracle-task/${JOB}"
+          ROLL="${WORK_TMP}/${TASK_SLUG}"
+          OUT_DIR="${RUNNER_TEMP}/oracle-out/${JOB}"
+          mkdir -p "$JOBS_DIR" "$WORK_TMP" "$OUT_DIR"
+          cp -R "tasks/${TASK_SLUG}" "$ROLL"
+          rm -rf "$ROLL/environment/Dockerfile" "$ROLL/validation" "$ROLL/environment/lock" "$ROLL/environment/image-manifest.json"
+
+          python3 - "$ROLL/task.toml" "$BASE_IMAGE" <<'EOF'
+          import re, sys
+          path, image = sys.argv[1], sys.argv[2]
+          text = open(path, encoding="utf-8").read()
+          def set_mode(src, section, mode, extra_line=None):
+              pat = rf'(?ms)^\[{section}\]\n.*?(?=^\[|\Z)'
+              m = re.search(pat, src)
+              if not m:
+                  return src
+              seg = m.group(0)
+              if re.search(r'(?m)^network_mode\s*=', seg):
+                  new = re.sub(r'(?m)^network_mode\s*=.*$', f'network_mode = "{mode}"', seg)
+              else:
+                  new = seg.rstrip('\n') + f'\nnetwork_mode = "{mode}"\n\n'
+              if extra_line and extra_line.split('=')[0].strip() not in new:
+                  new = new.rstrip('\n') + f'\n{extra_line}\n\n'
+              return src.replace(seg, new)
+          text = set_mode(text, 'environment', 'no-network', f'docker_image = "{image}"')
+          text = set_mode(text, 'agent', 'no-network')
+          text = set_mode(text, 'verifier', 'no-network')
+          open(path, 'w', encoding="utf-8").write(text)
+          EOF
+
+          harbor run \
+            --path "$ROLL" \
+            --agent oracle \
+            --env docker \
+            --override-cpus 4 \
+            --jobs-dir "$JOBS_DIR" \
+            --job-name "$JOB" \
+            --n-concurrent 1 \
+            --yes
+
+          sudo chown -R "$(id -u):$(id -g)" "$JOBS_DIR" || true
+          python3 - "$JOBS_DIR/$JOB" "$OUT_DIR" <<'EOF' | tee "$OUT_DIR/oracle-summary.txt"
+          import json, sys
+          from pathlib import Path
+          job = Path(sys.argv[1])
+          for res_p in sorted(job.glob("*__*/result.json")):
+              d = json.loads(res_p.read_text(encoding="utf-8"))
+              rew = ((d.get("verifier_result") or {}).get("rewards") or {}).get("reward")
+              print(f"[ORACLE] trial={res_p.parent.name} reward={rew} exc={d.get('exception_info')}")
+              m = res_p.parent / "verifier" / "metrics.json"
+              if m.is_file():
+                  print(m.read_text(encoding="utf-8"))
+              else:
+                  st = res_p.parent / "verifier" / "test-stdout.txt"
+                  if st.is_file():
+                      print(st.read_text(encoding="utf-8")[-4000:])
+          EOF
+          echo "OUT_DIR=${OUT_DIR}" >> "$GITHUB_ENV"
+
+      - name: Upload oracle repeat artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-${{ inputs.task }}-${{ matrix.rep_tag }}-${{ github.run_id }}
+          path: ${{ env.OUT_DIR }}
+          retention-days: 14
