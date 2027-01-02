@@ -1,0 +1,179 @@
+name: Fork Cross-Core Oracle Reproducibility Sweep ($0 API)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit SHA on haorandai/ai-infra-bench"
+        required: false
+        default: "edf95375998ffd3f26401d60c011986208cf2fef"
+        type: string
+      tasks:
+        description: "Comma-separated task slugs"
+        required: true
+        type: string
+      cpus_list:
+        description: "Comma-separated --override-cpus values (e.g. 2,4)"
+        required: false
+        default: "2,4"
+        type: string
+      harbor_version:
+        description: "Harbor version"
+        required: false
+        default: "0.22.0"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix_json: ${{ steps.build.outputs.matrix_json }}
+    steps:
+      - id: build
+        env:
+          RAW_TASKS: ${{ inputs.tasks }}
+          RAW_CPUS: ${{ inputs.cpus_list }}
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          tasks = [x.strip() for x in os.environ["RAW_TASKS"].split(",") if x.strip()]
+          cpus = [int(x.strip()) for x in os.environ["RAW_CPUS"].split(",") if x.strip()]
+          items = [{"task": t, "cpus": c} for t in tasks for c in cpus]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write("matrix_json=" + json.dumps({"include": items}) + "\n")
+          print("Matrix:", items)
+          EOF
+
+  sweep:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix_json) }}
+    env:
+      TASK_SLUG: ${{ matrix.task }}
+      OVERRIDE_CPUS: ${{ matrix.cpus }}
+      TARGET_REF: ${{ inputs.ref }}
+      HARBOR_VERSION: ${{ inputs.harbor_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+
+      - name: Install Harbor
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade "harbor==${HARBOR_VERSION}"
+          harbor --version
+
+      - name: Build base image and run Harbor oracle at override_cpus
+        run: |
+          set -euo pipefail
+          TASK_DIR="tasks/${TASK_SLUG}"
+          BASE_IMAGE="fork-ci/${TASK_SLUG}:base"
+          docker buildx build --load --provenance=false \
+            --tag "$BASE_IMAGE" \
+            --file "$TASK_DIR/environment/Dockerfile" \
+            "$TASK_DIR/environment"
+
+          STAMP=$(date -u +%Y%m%d-%H%M%S)
+          JOB="${TASK_SLUG}--oracle--c${OVERRIDE_CPUS}--${STAMP}"
+          JOBS_DIR="${RUNNER_TEMP}/harbor-jobs/cross-core"
+          WORK_TMP="${RUNNER_TEMP}/cross-core-task/${JOB}"
+          ROLL="${WORK_TMP}/${TASK_SLUG}"
+          OUT_DIR="${RUNNER_TEMP}/cross-core-out/${JOB}"
+          mkdir -p "$JOBS_DIR" "$WORK_TMP" "$OUT_DIR"
+          cp -R "tasks/${TASK_SLUG}" "$ROLL"
+          rm -rf "$ROLL/environment/Dockerfile" "$ROLL/validation" "$ROLL/environment/lock" "$ROLL/environment/image-manifest.json"
+
+          python3 - "$ROLL/task.toml" "$BASE_IMAGE" <<'EOF'
+          import re, sys
+          path, image = sys.argv[1], sys.argv[2]
+          text = open(path, encoding="utf-8").read()
+          def set_mode(src, section, mode, extra_line=None):
+              pat = rf'(?ms)^\[{section}\]\n.*?(?=^\[|\Z)'
+              m = re.search(pat, src)
+              if not m:
+                  return src
+              seg = m.group(0)
+              if re.search(r'(?m)^network_mode\s*=', seg):
+                  new = re.sub(r'(?m)^network_mode\s*=.*$', f'network_mode = "{mode}"', seg)
+              else:
+                  new = seg.rstrip('\n') + f'\nnetwork_mode = "{mode}"\n\n'
+              if extra_line and extra_line.split('=')[0].strip() not in new:
+                  new = new.rstrip('\n') + f'\n{extra_line}\n\n'
+              return src.replace(seg, new)
+          text = set_mode(text, 'environment', 'no-network', f'docker_image = "{image}"')
+          text = set_mode(text, 'agent', 'no-network')
+          text = set_mode(text, 'verifier', 'no-network')
+          open(path, 'w', encoding="utf-8").write(text)
+          EOF
+
+          lscpu > "$OUT_DIR/lscpu.txt" || true
+          set +e
+          harbor run \
+            --path "$ROLL" \
+            --agent oracle \
+            --env docker \
+            --override-cpus "$OVERRIDE_CPUS" \
+            --jobs-dir "$JOBS_DIR" \
+            --job-name "$JOB" \
+            --n-concurrent 1 \
+            --yes > "$OUT_DIR/harbor.log" 2>&1
+          HARBOR_RC=$?
+          set -e
+
+          python3 - "$JOBS_DIR/$JOB" "$OUT_DIR" "$TASK_SLUG" "$OVERRIDE_CPUS" "$HARBOR_RC" <<'EOF' | tee "$OUT_DIR/result-summary.json"
+          import json, re, sys
+          from pathlib import Path
+          job, out_dir, task, cpus, rc = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+          lscpu = (out_dir / "lscpu.txt").read_text(errors="ignore")
+          m_model = re.search(r"Model name:\s*(.+)", lscpu)
+          rec = {
+              "task": task,
+              "override_cpus": cpus,
+              "harbor_rc": rc,
+              "cpu_model": m_model.group(1).strip() if m_model else "unknown",
+              "has_avx2": "avx2" in lscpu.lower(),
+              "has_avx512": "avx512" in lscpu.lower(),
+              "reward": None,
+              "exception": None,
+              "tail": "",
+          }
+          for res_p in sorted(job.glob("*__*/result.json")):
+              try:
+                  d = json.loads(res_p.read_text(encoding="utf-8"))
+                  rec["reward"] = ((d.get("verifier_result") or {}).get("rewards") or {}).get("reward")
+                  rec["exception"] = d.get("exception_info")
+              except Exception as exc:
+                  rec["exception"] = str(exc)
+              for extra in ("metrics.json", "report.json", "test-stdout.txt"):
+                  ep = res_p.parent / "verifier" / extra
+                  if ep.is_file():
+                      try:
+                          (out_dir / extra).write_bytes(ep.read_bytes())
+                      except OSError:
+                          pass
+              st = res_p.parent / "verifier" / "test-stdout.txt"
+              if st.is_file():
+                  try:
+                      rec["tail"] = st.read_text(errors="ignore")[-1500:]
+                  except OSError:
+                      pass
+          print(json.dumps(rec, indent=2))
+          EOF
+          echo "OUT_DIR=${OUT_DIR}" >> "$GITHUB_ENV"
+
+      - name: Upload cross-core artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crosscore-${{ matrix.task }}-c${{ matrix.cpus }}-${{ github.run_id }}
+          path: ${{ env.OUT_DIR }}
+          retention-days: 14
